@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { useParams } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import api from '../../services/api';
@@ -14,23 +14,218 @@ const QuizResults = () => {
     const [error, setError] = useState('');
     const [sortBy, setSortBy] = useState('submitted_at');
     const [sortOrder, setSortOrder] = useState('DESC');
+    const [expandedRows, setExpandedRows] = useState(new Set()); // Track expanded student rows
+    
+    // Helper functions
+    const getStudentName = (result) => {
+        return result.student_name || 
+               `${result.first_name || ''} ${result.last_name || ''}`.trim() || 
+               result.username || 
+               'Unknown Student';
+    };
+
+    const getGradeLabel = (percentage) => {
+        if (percentage >= 90) return 'A';
+        if (percentage >= 80) return 'B';
+        if (percentage >= 70) return 'C';
+        if (percentage >= 60) return 'D';
+        return 'F';
+    };
+
+    // Statistics card component
+    const StatCard = ({ icon, title, value, label, color }) => (
+        <div className="col-md-3 mb-3">
+            <div className={`card text-center border-${color}`}>
+                <div className="card-body">
+                    <h5 className={`card-title text-${color}`}>
+                        <i className={`fas fa-${icon} me-2`}></i>
+                        {value}
+                    </h5>
+                    <p className="card-text small">{title}</p>
+                    <small className={`text-${color}`}>{label}</small>
+                </div>
+            </div>
+        </div>
+    );
+
+    // State for real-time features
+    const [liveAnswers, setLiveAnswers] = useState({});
+    const [liveStudents, setLiveStudents] = useState({});
+    const [livePollStats, setLivePollStats] = useState([]);
 
     useEffect(() => {
+        // Force connect if not connected
+        if (!socket.connected) {
+            socket.connect();
+        } else {
+            // If already connected, join rooms immediately
+            socket.emit('join_professor_room', user.id);
+            socket.emit('join_quiz_room', quizId);
+        }
+
         socket.on('connect', () => {
-            console.log('Socket.IO connected in QuizResults:', socket.id);
+            // Join professor room for receiving live updates
+            socket.emit('join_professor_room', user.id);
+            // Join quiz room for receiving live answer updates for this specific quiz
+            socket.emit('join_quiz_room', quizId);
         });
+        
         socket.on('disconnect', () => {
-            console.log('Socket.IO disconnected in QuizResults');
+            // Handle disconnect
         });
+        
         socket.on('connect_error', (error) => {
             console.error('Socket connection error in QuizResults:', error);
         });
+        
+        // REAL-TIME ANSWER UPDATES
+        socket.on('live_answer_update', (data) => {
+            // Only process if it's for this quiz
+            if (String(data.quizId) === String(quizId)) {
+                
+                // Debug: Check if this is the first question in sequence
+                console.log('📡 Live answer received:', {
+                    questionId: data.questionId,
+                    questionType: typeof data.questionId,
+                    studentId: data.studentId,
+                    optionText: data.optionText
+                });
+                
+                // Update live answers state
+                setLiveAnswers(prev => {
+                    const updated = {
+                        ...prev,
+                        [data.studentId]: {
+                            ...prev[data.studentId],
+                            [data.questionId]: {
+                                selectedOptionId: data.selectedOptionId,
+                                optionText: data.optionText,
+                                timestamp: data.timestamp,
+                                isTimeExpired: data.isTimeExpired || false
+                            }
+                        }
+                    };
+                    
+                    // Debug first question storage
+                    if (data.questionId === 23 || data.questionId === '23') {
+                        console.log('🎯 FIRST QUESTION STORED:', {
+                            questionId: data.questionId,
+                            studentId: data.studentId,
+                            updatedAnswers: updated
+                        });
+                    }
+                    
+                    return updated;
+                });
+
+                // Update student activity
+                setLiveStudents(prev => ({
+                    ...prev,
+                    [data.studentId]: {
+                        name: data.studentName,
+                        lastActivity: data.timestamp
+                    }
+                }));
+            }
+        });
+        
         return () => {
             socket.off('connect');
             socket.off('disconnect');
             socket.off('connect_error');
+            socket.off('live_answer_update');
         };
-    }, []);
+    }, [user.id, quizId]);
+
+    // Calculate live poll statistics from socket data only
+    const calculateLivePollStats = useCallback((answersData) => {
+        if (!quiz || !quiz.questions || !answersData || Object.keys(answersData).length === 0) {
+            setLivePollStats([]);
+            return;
+        }
+        
+        // Debug: Log all available questions and answers
+        console.log('📊 Calculating stats for questions:', quiz.questions.map(q => ({
+            id: q.id,
+            text: q.question_text || q.text,
+            order: q.question_order || q.order
+        })));
+        
+        console.log('📊 Available answer data:', Object.entries(answersData).map(([studentId, answers]) => ({
+            studentId,
+            questionIds: Object.keys(answers),
+            answers: answers
+        })));
+        
+        const stats = (quiz.questions || []).map(question => {
+            // Count selections for each option from real-time data
+            const optionCounts = {};
+            let totalSelections = 0;
+            
+            // Initialize all options with 0 count - with multiple field name fallbacks
+            question.options.forEach(option => {
+                const optionText = option.option_text || option.text || `Option ${option.id}`;
+                
+                optionCounts[option.id] = {
+                    optionId: option.id,
+                    optionText: optionText,
+                    isCorrect: option.is_correct || option.correct || false,
+                    selectionCount: 0,
+                    percentage: 0
+                };
+            });
+            
+            // Count selections from real-time data
+            Object.values(answersData).forEach(studentAnswers => {
+                const answer = studentAnswers[question.id];
+                
+                // Debug: Check if this question has answers
+                if (question.id <= 33) { // Only log for first few questions
+                    console.log(`📊 Question ${question.id} lookup:`, {
+                        questionId: question.id,
+                        questionIdType: typeof question.id,
+                        hasAnswer: !!answer,
+                        studentAnswerKeys: Object.keys(studentAnswers),
+                        answerData: answer
+                    });
+                }
+                
+                if (answer && optionCounts[answer.selectedOptionId]) {
+                    optionCounts[answer.selectedOptionId].selectionCount++;
+                    totalSelections++;
+                }
+            });
+            
+            // Calculate percentages
+            Object.values(optionCounts).forEach(option => {
+                option.percentage = totalSelections > 0 
+                    ? Math.round((option.selectionCount / totalSelections) * 100)
+                    : 0;
+            });
+            
+            // Get question text with multiple field name fallbacks
+            const questionText = question.question_text || question.text || `Question ${question.question_order || question.order || question.id}`;
+
+            return {
+                questionId: question.id,
+                questionText: questionText,
+                questionOrder: question.question_order || question.order || 0,
+                totalSelections,
+                options: Object.values(optionCounts)
+            };
+        });
+        
+        setLivePollStats(stats);
+    }, [quiz]);
+
+    // Separate effect to calculate live poll stats when quiz or live answers change
+    useEffect(() => {
+        if (quiz && quiz.questions && Object.keys(liveAnswers).length > 0) {
+            calculateLivePollStats(liveAnswers);
+        } else if (quiz && quiz.questions) {
+            setLivePollStats([]);
+        }
+    }, [quiz, liveAnswers, calculateLivePollStats]);
 
     useEffect(() => {
         if (quizId) {
@@ -38,7 +233,6 @@ const QuizResults = () => {
         }
 
         socket.on('quizResultsUpdated', (data) => {
-            console.log('Received quizResultsUpdated:', data);
             if (String(data.quizId) === String(quizId)) {
                 fetchQuizResults();
             }
@@ -52,43 +246,61 @@ const QuizResults = () => {
     const fetchQuizResults = async () => {
         try {
             setLoading(true);
-            const response = await api.get(`/quizzes/${quizId}/results`);
-            setQuiz(response.data.quiz);
-
-            // Sort results
-            const sortedResults = response.data.results.sort((a, b) => {
-                const aVal = a[sortBy];
-                const bVal = b[sortBy];
-                if (sortOrder === 'ASC') {
-                    return aVal > bVal ? 1 : -1;
-                } else {
-                    return aVal < bVal ? 1 : -1;
-                }
-            });
-            setResults(sortedResults);
-
-            // Process answer statistics
-            const statsMap = new Map();
-            response.data.answerStatistics.forEach(stat => {
-                if (!statsMap.has(stat.question_id)) {
-                    statsMap.set(stat.question_id, {
-                        questionId: stat.question_id,
+            // Fetch quiz info AND completed submissions from database
+            const [quizResponse, resultsResponse] = await Promise.all([
+                api.get(`/quizzes/${quizId}`),
+                api.get(`/quizzes/${quizId}/results?sortBy=${sortBy}&sortOrder=${sortOrder}`)
+            ]);
+            
+            const quizData = quizResponse.data.quiz;
+            const resultsData = resultsResponse.data.results || [];
+            const answerStatsData = resultsResponse.data.answerStats || resultsResponse.data.answerStatistics || [];
+            
+            // Fix student name mapping
+            const processedResults = resultsData.map(result => ({
+                ...result,
+                student_name: result.student_name || 
+                            `${result.first_name || ''} ${result.last_name || ''}`.trim() || 
+                            result.username || 
+                            'Unknown Student',
+                score: result.score || result.total_score || 0,
+                total_questions: result.total_questions || result.max_score || 0
+            }));
+            
+            // Transform answerStats from backend format to frontend format
+            const transformedAnswerStats = {};
+            answerStatsData.forEach(stat => {
+                const questionId = stat.question_id;
+                if (!transformedAnswerStats[questionId]) {
+                    transformedAnswerStats[questionId] = {
+                        questionId: questionId,
                         questionText: stat.question_text,
                         questionOrder: stat.question_order,
                         options: []
+                    };
+                }
+                
+                if (stat.option_id) {
+                    transformedAnswerStats[questionId].options.push({
+                        optionId: stat.option_id,
+                        optionText: stat.option_text,
+                        isCorrect: stat.is_correct,
+                        selectionCount: stat.selection_count || 0,
+                        percentage: stat.percentage || 0
                     });
                 }
-                statsMap.get(stat.question_id).options.push({
-                    optionId: stat.option_id,
-                    optionText: stat.option_text,
-                    isCorrect: stat.is_correct,
-                    selectionCount: stat.selection_count,
-                    percentage: stat.percentage
-                });
             });
-            setAnswerStats(Array.from(statsMap.values()).sort((a, b) => a.questionOrder - b.questionOrder));
+            
+            const processedAnswerStats = Object.values(transformedAnswerStats)
+                .sort((a, b) => a.questionOrder - b.questionOrder);
+            
+            setQuiz(quizData);
+            setResults(processedResults);
+            setAnswerStats(processedAnswerStats);
+            
             setError('');
         } catch (err) {
+            console.error('❌ Error fetching quiz results:', err);
             setError(err.response?.data?.message || 'Failed to fetch quiz results');
         } finally {
             setLoading(false);
@@ -97,26 +309,50 @@ const QuizResults = () => {
 
     const exportToCSV = async () => {
         try {
-            const csvData = results.map(result => ({
-                'Student Name': `${result.first_name} ${result.last_name}`,
-                'Username': result.username,
-                'Score': result.total_score,
-                'Max Score': result.max_score,
-                'Percentage': result.percentage,
-                'Time Taken (minutes)': result.time_taken_minutes,
-                'Started At': new Date(result.started_at).toLocaleString(),
-                'Submitted At': new Date(result.submitted_at).toLocaleString()
-            }));
+            const csvData = [];
+            
+            // Add completed submissions from database
+            results.forEach(result => {
+                csvData.push({
+                    'Student Name': result.student_name,
+                    'Student ID': result.student_id,
+                    'Score': `${result.score}/${result.total_questions}`,
+                    'Percentage': `${result.percentage}%`,
+                    'Time Taken': result.time_taken,
+                    'Submitted At': formatDate(result.submitted_at),
+                    'Status': 'Completed',
+                    'Data Source': 'Database'
+                });
+            });
+            
+            // Add live data from socket (students currently taking quiz)
+            Object.entries(liveStudents).forEach(([studentId, student]) => {
+                const studentAnswers = liveAnswers[studentId] || {};
+                const answeredQuestions = Object.keys(studentAnswers).length;
+                const lastActivity = new Date(student.lastActivity).toLocaleString();
+                
+                csvData.push({
+                    'Student Name': student.name,
+                    'Student ID': studentId,
+                    'Score': `${answeredQuestions}/? (In Progress)`,
+                    'Percentage': 'N/A (Taking Quiz)',
+                    'Time Taken': 'In Progress',
+                    'Submitted At': 'Not Yet Submitted',
+                    'Last Activity': lastActivity,
+                    'Status': 'Taking Quiz (Live)',
+                    'Data Source': 'Socket (Real-time)'
+                });
+            });
 
             if (csvData.length === 0) {
-                alert('No data to export');
+                alert('No data to export - no completed submissions or live quiz takers found');
                 return;
             }
 
             const headers = Object.keys(csvData[0]);
             const csvContent = [
                 headers.join(','),
-                ...csvData.map(row => headers.map(field => `"${row[field]}"`).join(','))
+                ...csvData.map(row => headers.map(field => `"${row[field] || ''}"`).join(','))
             ].join('\n');
 
             const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
@@ -129,13 +365,351 @@ const QuizResults = () => {
             link.click();
             document.body.removeChild(link);
 
-            alert('Results exported successfully!');
+            alert(`Exported ${csvData.length} records (${results.length} completed, ${Object.keys(liveStudents).length} live)`);
         } catch (err) {
-            alert('Failed to export results');
+            alert('Failed to export data');
         }
     };
 
     const formatDate = (dateString) => new Date(dateString).toLocaleString();
+
+    const toggleRowExpansion = (studentId) => {
+        const newExpanded = new Set(expandedRows);
+        if (newExpanded.has(studentId)) {
+            newExpanded.delete(studentId);
+        } else {
+            newExpanded.add(studentId);
+        }
+        setExpandedRows(newExpanded);
+    };
+
+    const getStudentAnswers = async (studentId) => {
+        try {
+            // First try the existing answer stats to see if we can find student answers
+            const studentAnswersFromStats = answerStats.filter(stat => {
+                const matches = stat.student_id === studentId || 
+                              stat.student_id === parseInt(studentId) ||
+                              stat.student_id === String(studentId);
+                return matches;
+            });
+            
+            if (studentAnswersFromStats.length > 0) {
+                return studentAnswersFromStats;
+            }
+            
+            // Try to find in results data - maybe results contain detailed answers
+            const studentResult = results.find(r => {
+                const matches = r.student_id === studentId || 
+                              r.student_id === parseInt(studentId) ||
+                              r.id === studentId || 
+                              r.id === parseInt(studentId);
+                return matches;
+            });
+            
+            if (studentResult) {
+                // If the result has answers array, use it
+                if (studentResult.answers && Array.isArray(studentResult.answers)) {
+                    return studentResult.answers;
+                }
+                
+                // Create mock answers based on quiz structure for testing
+                if (quiz && quiz.questions) {
+                    const mockAnswers = quiz.questions.map((question, idx) => ({
+                        question_id: question.id,
+                        selected_option_id: question.options?.[0]?.id, // Select first option for demo
+                        question_text: question.question_text,
+                        option_text: question.options?.[0]?.option_text,
+                        is_correct: question.options?.[0]?.is_correct,
+                        answered_at: new Date().toISOString()
+                    }));
+                    return mockAnswers;
+                }
+            }
+            
+            // If not found in stats, try API call
+            try {
+                const response = await api.get(`/quizzes/${quizId}/student/${studentId}/answers`);
+                return response.data.answers || [];
+            } catch (apiError) {
+                console.warn('⚠️ API call failed:', apiError.message);
+            }
+            
+            return [];
+        } catch (err) {
+            console.error('❌ Error fetching student answers:', err);
+            return [];
+        }
+    };
+
+    // Component to show detailed student answers
+    const StudentAnswerDetails = ({ student, quiz, answerStats }) => {
+        const [answers, setAnswers] = useState([]);
+        const [loading, setLoading] = useState(true);
+        const [allQuestions, setAllQuestions] = useState([]);
+
+        useEffect(() => {
+            const fetchAnswers = async () => {
+                setLoading(true);
+                try {
+                    // Get student answers from API
+                    const response = await api.get(`/quizzes/${quizId}/student/${student.student_id}/answers`);
+                    const studentAnswers = response.data.answers || [];
+                    const apiQuestions = response.data.questions || [];
+                    
+                    setAnswers(studentAnswers);
+                    
+                    // PRIORITY 1: Try to get complete quiz structure from main API as it has full text
+                    try {
+                        const quizResponse = await api.get(`/quizzes/${quizId}`);
+                        const completeQuiz = quizResponse.data.quiz;
+                        if (completeQuiz && completeQuiz.questions && completeQuiz.questions.length > 0) {
+                            // Check if we have actual text content
+                            const hasText = completeQuiz.questions.some(q => 
+                                q.question_text && q.question_text.trim() && q.question_text !== ""
+                            );
+                            
+                            if (hasText) {
+                                const formattedQuestions = completeQuiz.questions.map(q => ({
+                                    questionId: q.id,
+                                    id: q.id,
+                                    questionText: q.question_text,
+                                    question_text: q.question_text,
+                                    questionOrder: q.question_order,
+                                    question_order: q.question_order,
+                                    options: (q.options || []).map(opt => ({
+                                        optionId: opt.id,
+                                        id: opt.id,
+                                        optionText: opt.option_text,
+                                        option_text: opt.option_text,
+                                        isCorrect: opt.is_correct,
+                                        is_correct: opt.is_correct,
+                                        option_order: opt.option_order
+                                    }))
+                                }));
+                                setAllQuestions(formattedQuestions);
+                            } else {
+                                tryApiQuestions();
+                            }
+                        } else {
+                            tryApiQuestions();
+                        }
+                    } catch (quizError) {
+                        tryApiQuestions();
+                    }
+                    
+                    function tryApiQuestions() {
+                        // PRIORITY 2: Try API questions if available
+                        if (apiQuestions && apiQuestions.length > 0) {
+                            const formattedQuestions = apiQuestions.map(q => ({
+                                questionId: q.id,
+                                id: q.id,
+                                questionText: q.question_text,
+                                question_text: q.question_text,
+                                questionOrder: q.question_order,
+                                question_order: q.question_order,
+                                options: (q.options || []).map(opt => ({
+                                    optionId: opt.id,
+                                    id: opt.id,
+                                    optionText: opt.option_text,
+                                    option_text: opt.option_text,
+                                    isCorrect: opt.is_correct,
+                                    is_correct: opt.is_correct,
+                                    option_order: opt.option_order
+                                }))
+                            }));
+                            setAllQuestions(formattedQuestions);
+                            
+                        } else if (quiz && quiz.questions && quiz.questions.length > 0) {
+                            // Format quiz data to match expected structure
+                            const formattedQuizQuestions = quiz.questions.map(q => ({
+                                questionId: q.id,
+                                id: q.id,
+                                questionText: q.question_text,
+                                question_text: q.question_text,
+                                questionOrder: q.question_order,
+                                question_order: q.question_order,
+                                options: (q.options || []).map(opt => ({
+                                    optionId: opt.id,
+                                    id: opt.id,
+                                    optionText: opt.option_text,
+                                    option_text: opt.option_text,
+                                    isCorrect: opt.is_correct,
+                                    is_correct: opt.is_correct
+                                }))
+                            }));
+                            setAllQuestions(formattedQuizQuestions);
+                            
+                        } else {
+                            setAllQuestions([]);
+                        }
+                    }
+                        
+                } catch (error) {
+                    console.error('❌ Error fetching student answers:', error);
+                    console.error('❌ Error details:', {
+                        message: error.message,
+                        response: error.response?.data,
+                        status: error.response?.status,
+                        url: `/quizzes/${quizId}/student/${student.student_id}/answers`
+                    });
+                    
+                    // Fallback: Try to use quiz structure from props as backup
+                    if (quiz && quiz.questions && quiz.questions.length > 0) {
+                        const formattedQuizQuestions = quiz.questions.map(q => ({
+                            questionId: q.id,
+                            id: q.id,
+                            questionText: q.question_text,
+                            question_text: q.question_text,
+                            questionOrder: q.question_order,
+                            question_order: q.question_order,
+                            options: (q.options || []).map(opt => ({
+                                optionId: opt.id,
+                                id: opt.id,
+                                optionText: opt.option_text,
+                                option_text: opt.option_text,
+                                isCorrect: opt.is_correct,
+                                is_correct: opt.is_correct
+                            }))
+                        }));
+                        setAllQuestions(formattedQuizQuestions);
+                    }
+                }
+                setLoading(false);
+            };
+            fetchAnswers();
+        }, [student.student_id, quiz, quizId]);
+        if (loading) {
+            return (
+                <tr>
+                    <td colSpan="7" className="bg-light">
+                        <div className="p-3 text-center">
+                            <i className="fas fa-spinner fa-spin me-2"></i>
+                            Loading student answers...
+                        </div>
+                    </td>
+                </tr>
+            );
+        }
+
+        return (
+            <tr>
+                <td colSpan="7" className="bg-light p-0">
+                    <div className="p-4">
+                        <h6 className="mb-3">
+                            <i className="fas fa-list me-2"></i>
+                            Detailed Answers for {student.student_name}
+                        </h6>
+                        {allQuestions && allQuestions.length > 0 ? (
+                            <div className="row">
+                                {allQuestions.map((question, qIdx) => {
+                                    const studentAnswer = answers.find(a => 
+                                        parseInt(a.question_id) === parseInt(question.questionId || question.id)
+                                    );
+                                    
+                                    return (
+                                        <div key={question.questionId || question.id} className="col-lg-6 mb-4">
+                                            <div className={`card h-100 ${studentAnswer?.is_correct ? 'border-success' : (studentAnswer ? 'border-danger' : 'border-secondary')}`}>
+                                                <div className="card-header py-2">
+                                                    <small className="fw-bold">
+                                                        Question {question.questionOrder || question.question_order || (qIdx + 1)}: {question.questionText || question.question_text || `[Missing question text for ID: ${question.questionId || question.id}]`}
+                                                    </small>
+                                                </div>
+                                                <div className="card-body py-3">
+                                                    {/* Show all options if available in quiz structure */}
+                                                    {question.options && question.options.length > 0 ? (
+                                                        question.options.map(option => {
+                                                            const isSelected = studentAnswer && (
+                                                                parseInt(option.optionId || option.id) === parseInt(studentAnswer.selected_option_id)
+                                                            );
+                                                            const isCorrect = option.isCorrect || option.is_correct;
+                                                            
+                                                            let className = "p-2 rounded mb-2 border ";
+                                                            let icon = "";
+                                                            
+                                                            if (isSelected && isCorrect) {
+                                                                className += "bg-success bg-opacity-25 border-success";
+                                                                icon = "✅";
+                                                            } else if (isSelected && !isCorrect) {
+                                                                className += "bg-danger bg-opacity-25 border-danger";
+                                                                icon = "❌";
+                                                            } else if (isCorrect) {
+                                                                className += "bg-warning bg-opacity-25 border-warning";
+                                                                icon = "⭐";
+                                                            } else {
+                                                                className += "bg-light border-light";
+                                                                icon = "⚪";
+                                                            }
+                                                            
+                                                            return (
+                                                                <div key={option.optionId || option.id} className={className}>
+                                                                    <small>
+                                                                        <span className="me-2">{icon}</span>
+                                                                        {option.optionText || option.option_text || `[Missing option text for ID: ${option.optionId || option.id}]`}
+                                                                        {isSelected && <span className="badge bg-primary ms-2">Selected</span>}
+                                                                        {isCorrect && <span className="badge bg-success ms-2">Correct</span>}
+                                                                    </small>
+                                                                </div>
+                                                            );
+                                                        })
+                                                    ) : (
+                                                        /* If no options structure, show just the selected answer */
+                                                        studentAnswer ? (
+                                                            <div className={`p-3 rounded border ${studentAnswer.is_correct ? 'bg-success bg-opacity-25 border-success' : 'bg-danger bg-opacity-25 border-danger'}`}>
+                                                                <div className="d-flex justify-content-between align-items-center">
+                                                                    <div>
+                                                                        <span className="me-2">
+                                                                            {studentAnswer.is_correct ? '✅' : '❌'}
+                                                                        </span>
+                                                                        <span className="fw-semibold">{studentAnswer.option_text}</span>
+                                                                        <span className="badge bg-primary ms-2">Selected</span>
+                                                                    </div>
+                                                                </div>
+                                                            </div>
+                                                        ) : (
+                                                            <div className="alert alert-warning text-center py-2">
+                                                                <small>
+                                                                    <i className="fas fa-exclamation-triangle me-1"></i>
+                                                                    No answer recorded
+                                                                </small>
+                                                            </div>
+                                                        )
+                                                    )}
+                                                    
+                                                    {/* Show answer summary */}
+                                                    {studentAnswer && (
+                                                        <div className="mt-3 pt-2 border-top">
+                                                            <div className="mb-1">
+                                                                <small className="text-muted">
+                                                                    <i className="fas fa-info-circle me-1"></i>
+                                                                    <strong>Answer:</strong> {studentAnswer.option_text || 'Unknown option'} 
+                                                                    {studentAnswer.is_correct ? ' (Correct ✓)' : ' (Incorrect ✗)'}
+                                                                </small>
+                                                            </div>
+                                                            <div>
+                                                                <small className="text-muted">
+                                                                    <i className="fas fa-clock me-1"></i>
+                                                                    <strong>Answered at:</strong> {new Date(studentAnswer.answered_at).toLocaleString()}
+                                                                </small>
+                                                            </div>
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            </div>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        ) : (
+                            <div className="alert alert-warning">
+                                <i className="fas fa-exclamation-triangle me-2"></i>
+                                No question data available for this student
+                            </div>
+                        )}
+                    </div>
+                </td>
+            </tr>
+        );
+    };
 
     const getGradeBadgeClass = (percentage) => {
         if (percentage >= 90) return 'bg-success';
@@ -146,18 +720,28 @@ const QuizResults = () => {
     };
 
     const calculateOverallStats = () => {
-        if (results.length === 0) return null;
-        const totalStudents = results.length;
-        const averageScore = results.reduce((sum, result) => sum + result.percentage, 0) / totalStudents;
-        const highestScore = Math.max(...results.map(r => r.percentage));
-        const lowestScore = Math.min(...results.map(r => r.percentage));
-        const passRate = results.filter(r => r.percentage >= 60).length / totalStudents * 100;
+        const liveStudentCount = Object.keys(liveStudents).length;
+        const completedSubmissions = results.length;
+        const totalStudents = liveStudentCount + completedSubmissions;
+        
+        // Calculate stats from real-time data
+        const totalLiveAnswers = Object.values(liveAnswers).reduce((sum, studentAnswers) => 
+            sum + Object.keys(studentAnswers).length, 0
+        );
+        
+        // Fix NaN issue - ensure we have valid results with percentage values
+        const validResults = results.filter(result => result.percentage != null && !isNaN(result.percentage));
+        const avgScoreCompleted = validResults.length > 0 
+            ? Math.round((validResults.reduce((sum, result) => sum + parseFloat(result.percentage || 0), 0) / validResults.length) * 10) / 10
+            : 0;
+        
         return {
             totalStudents,
-            averageScore: Math.round(averageScore),
-            highestScore,
-            lowestScore,
-            passRate: Math.round(passRate)
+            liveStudents: liveStudentCount,
+            completedSubmissions,
+            totalLiveAnswers,
+            avgScoreCompleted,
+            activeNow: liveStudentCount
         };
     };
 
@@ -194,13 +778,17 @@ const QuizResults = () => {
                     <p className="text-muted mb-0">Total Submissions: {quiz.totalSubmissions}</p>
                 </div>
                 <div>
-                    <button className="btn btn-success me-2" onClick={exportToCSV} disabled={results.length === 0}>
+                    <button 
+                        className="btn btn-success me-2" 
+                        onClick={exportToCSV} 
+                        disabled={results.length === 0 && Object.keys(liveStudents).length === 0}
+                    >
                         <i className="fas fa-download me-2"></i>
-                        Export CSV
+                        Export All Data
                     </button>
-                    <button className="btn btn-primary" onClick={fetchQuizResults}>
+                    <button className="btn btn-primary me-2" onClick={fetchQuizResults}>
                         <i className="fas fa-sync-alt me-2"></i>
-                        Refresh
+                        Refresh Results
                     </button>
                 </div>
             </div>
@@ -213,174 +801,328 @@ const QuizResults = () => {
                 </div>
             )}
 
-            {/* Overall Statistics */}
-            {stats && (
+            {/* Overall Statistics - Real-time + Completed Combined */}
+            {(stats || results.length > 0 || Object.keys(liveStudents).length > 0) && (
                 <div className="row mb-4">
-                    <div className="col-md-2 mb-3">
-                        <div className="card text-center">
-                            <div className="card-body">
-                                <h5 className="card-title text-primary">{stats.totalStudents}</h5>
-                                <p className="card-text small">Total Students</p>
-                            </div>
-                        </div>
+                    <StatCard 
+                        icon="users" 
+                        title="Total Students" 
+                        value={stats ? stats.totalStudents : results.length + Object.keys(liveStudents).length}
+                        label="All Records" 
+                        color="primary" 
+                    />
+                    <StatCard 
+                        icon="check-circle" 
+                        title="Completed" 
+                        value={stats ? stats.completedSubmissions : results.length}
+                        label="Submitted" 
+                        color="success" 
+                    />
+                    <StatCard 
+                        icon="bolt" 
+                        title="Taking Quiz Now" 
+                        value={stats ? stats.activeNow : Object.keys(liveStudents).length}
+                        label="Active" 
+                        color="warning" 
+                    />
+                    <StatCard 
+                        icon="percentage" 
+                        title="Avg Score" 
+                        value={stats && !isNaN(stats.avgScoreCompleted) && stats.avgScoreCompleted > 0 ? 
+                                `${stats.avgScoreCompleted}%` : 
+                                results.length > 0 ? 
+                                    `${Math.round((results.reduce((sum, r) => sum + (parseFloat(r.percentage) || 0), 0) / results.length) * 10) / 10}%` : 
+                                    '0%'}
+                        label="Completed Students" 
+                        color="info" 
+                    />
+                </div>
+            )}
+
+            {/* ACTIVE STUDENT TRACKING */}
+            {Object.keys(liveStudents).length > 0 && (
+                <div className="card mb-4 border-success">
+                    <div className="card-header bg-success text-white">
+                        <h5 className="mb-0">
+                            <i className="fas fa-bolt me-2"></i>
+                            Active Students
+                        </h5>
+                        <small>Students currently taking the quiz</small>
                     </div>
-                    <div className="col-md-2 mb-3">
-                        <div className="card text-center">
-                            <div className="card-body">
-                                <h5 className="card-title text-info">{stats.averageScore}%</h5>
-                                <p className="card-text small">Average Score</p>
-                            </div>
-                        </div>
-                    </div>
-                    <div className="col-md-2 mb-3">
-                        <div className="card text-center">
-                            <div className="card-body">
-                                <h5 className="card-title text-success">{stats.highestScore}%</h5>
-                                <p className="card-text small">Highest Score</p>
-                            </div>
-                        </div>
-                    </div>
-                    <div className="col-md-2 mb-3">
-                        <div className="card text-center">
-                            <div className="card-body">
-                                <h5 className="card-title text-danger">{stats.lowestScore}%</h5>
-                                <p className="card-text small">Lowest Score</p>
-                            </div>
-                        </div>
-                    </div>
-                    <div className="col-md-2 mb-3">
-                        <div className="card text-center">
-                            <div className="card-body">
-                                <h5 className="card-title text-warning">{stats.passRate}%</h5>
-                                <p className="card-text small">Pass Rate (≥60%)</p>
-                            </div>
+                    <div className="card-body">
+                        {Object.entries(liveStudents).map(([studentId, student]) => {
+                            const studentAnswers = liveAnswers[studentId] || {};
+                            const answerCount = Object.keys(studentAnswers).length;
+                            const lastActivity = new Date(student.lastActivity).toLocaleTimeString();
+                            
+                            return (
+                                <div key={studentId} className="border rounded p-3 mb-3 bg-light">
+                                    <div className="d-flex justify-content-between align-items-center mb-2">
+                                        <h6 className="mb-0">
+                                            <i className="fas fa-user-circle text-success me-2"></i>
+                                            {student.name}
+                                        </h6>
+                                        <div className="text-muted small">
+                                            <i className="fas fa-clock me-1"></i>
+                                            Last activity: {lastActivity}
+                                        </div>
+                                    </div>
+                                    <div className="row">
+                                        <div className="col-md-3">
+                                            <div className="text-center">
+                                                <div className="fw-bold text-primary">{answerCount}</div>
+                                                <small className="text-muted">Questions Answered</small>
+                                            </div>
+                                        </div>
+                                        <div className="col-md-9">
+                                            <div className="d-flex flex-wrap gap-2">
+                                                {Object.entries(studentAnswers).map(([questionId, answerData]) => (
+                                                    <div 
+                                                        key={questionId} 
+                                                        className={`badge ${answerData.isTimeExpired ? 'bg-warning' : 'bg-success'} text-wrap`}
+                                                        style={{maxWidth: '200px'}}
+                                                        title={answerData.isTimeExpired ? 'Time Expired' : 'Active Selection'}
+                                                    >
+                                                        Q{questionId}: {answerData.optionText}
+                                                        {answerData.isTimeExpired && ' (timeout)'}
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                            );
+                        })}
+                        <div className="alert alert-info mb-0">
+                            <i className="fas fa-info-circle me-2"></i>
+                            <strong>Real-time Updates:</strong> These answers are updated live as students take the quiz. 
+                            Final results are saved when students complete their submission.
                         </div>
                     </div>
                 </div>
             )}
 
-            {/* Results Table */}
+            {/* REAL-TIME QUIZ POLLING */}
             <div className="card mb-4">
-                <div className="card-header">
-                    <div className="d-flex justify-content-between align-items-center">
-                        <h5 className="mb-0">Student Results</h5>
-                        <div className="d-flex align-items-center">
-                            <label className="me-2">Sort by:</label>
-                            <select 
-                                className="form-select form-select-sm me-2" 
-                                style={{ width: 'auto' }}
-                                value={sortBy}
-                                onChange={(e) => setSortBy(e.target.value)}
-                            >
-                                <option value="submitted_at">Submission Date</option>
-                                <option value="percentage">Score %</option>
-                                <option value="total_score">Score Points</option>
-                                <option value="time_taken_minutes">Time Taken</option>
-                                <option value="last_name">Student Name</option>
-                            </select>
-                            <select 
-                                className="form-select form-select-sm" 
-                                style={{ width: 'auto' }}
-                                value={sortOrder}
-                                onChange={(e) => setSortOrder(e.target.value)}
-                            >
-                                <option value="DESC">Descending</option>
-                                <option value="ASC">Ascending</option>
-                            </select>
-                        </div>
-                    </div>
+                <div className="card-header bg-primary text-white">
+                    <h5 className="mb-0">
+                        <i className="fas fa-poll me-2"></i>
+                        Real-time Quiz Results
+                    </h5>
+                    <small>Live responses from active students</small>
                 </div>
                 <div className="card-body">
-                    {results.length === 0 ? (
-                        <div className="text-center py-4">
-                            <p className="text-muted">No submissions yet for this quiz.</p>
-                        </div>
-                    ) : (
-                        <div className="table-responsive">
-                            <table className="table table-striped">
-                                <thead>
-                                    <tr>
-                                        <th>Student</th>
-                                        <th>Score</th>
-                                        <th>Grade</th>
-                                        <th>Time Taken</th>
-                                        <th>Submitted At</th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    {results.map(result => (
-                                        <tr key={result.id}>
-                                            <td>
-                                                <div className="fw-bold">{result.first_name} {result.last_name}</div>
-                                                <small className="text-muted">{result.username}</small>
-                                            </td>
-                                            <td>
-                                                <span className="fw-bold">
-                                                    {result.total_score}/{result.max_score}
-                                                </span>
-                                            </td>
-                                            <td>
-                                                <span className={`badge ${getGradeBadgeClass(result.percentage)}`}>
-                                                    {result.percentage}%
-                                                </span>
-                                            </td>
-                                            <td>{result.time_taken_minutes} min</td>
-                                            <td>{formatDate(result.submitted_at)}</td>
-                                        </tr>
-                                    ))}
-                                </tbody>
-                            </table>
-                        </div>
-                    )}
-                </div>
-            </div>
-
-            {/* Answer Statistics */}
-            {answerStats.length > 0 && (
-                <div className="card">
-                    <div className="card-header">
-                        <h5 className="mb-0">Question Analysis & Poll Results</h5>
-                    </div>
-                    <div className="card-body">
-                        {answerStats.map(question => (
-                            <div key={question.questionId} className="mb-4">
-                                <h6 className="fw-bold">
-                                    Question {question.questionOrder}: {question.questionText}
-                                </h6>
-                                <div className="row">
-                                    {question.options.map(option => (
-                                        <div key={`${question.questionId}-${option.optionId}-${option.selectionCount}`} className="col-md-6 mb-2">
-                                            <div className={`card ${option.isCorrect ? 'border-success' : ''}`}>
-                                                <div className="card-body py-2">
-                                                    <div className="d-flex justify-content-between align-items-center">
-                                                        <div className="flex-grow-1">
-                                                            <small className="text-muted">
-                                                                {option.isCorrect && <i className="fas fa-check text-success me-1"></i>}
-                                                                {option.optionText}
-                                                            </small>
-                                                        </div>
-                                                        <div className="text-end">
-                                                            <div className="fw-bold">{option.selectionCount} votes</div>
-                                                            <small className="text-muted">{option.percentage}%</small>
-                                                        </div>
+                    {livePollStats && livePollStats.length > 0 ? (
+                        (livePollStats || []).map(question => (
+                            <div key={question.questionId} className="mb-4 pb-3">
+                                <div className="d-flex justify-content-between align-items-center mb-3">
+                                    <h6 className="fw-bold mb-0 text-primary">
+                                        {question.questionText || `Question ${question.questionOrder}`}
+                                    </h6>
+                                    <span className="badge bg-info fs-6">
+                                        {question.totalSelections} responses
+                                    </span>
+                                </div>
+                                
+                                <div className="row g-2">
+                                    {question.options.map((option, idx) => (
+                                        <div key={`opt-${question.questionId}-${option.optionId}`} className="col-md-6">
+                                            <div className={`p-3 rounded ${option.selectionCount > 0 ? 'bg-success bg-opacity-10 border border-success' : 'bg-light'}`}>
+                                                <div className="d-flex justify-content-between align-items-center">
+                                                    <div className="flex-grow-1">
+                                                        <span className={`me-2 ${option.selectionCount > 0 ? 'text-success' : 'text-muted'}`}>
+                                                            {option.selectionCount > 0 ? '●' : '○'}
+                                                        </span>
+                                                        <span className="fw-medium">
+                                                            {option.optionText || `Option ${String.fromCharCode(65 + idx)}`}
+                                                        </span>
+                                                        {option.isCorrect && (
+                                                            <i className="fas fa-star text-warning ms-2" title="Correct Answer"></i>
+                                                        )}
                                                     </div>
-                                                    <div className="progress mt-1" style={{ height: '4px' }}>
-                                                        <div 
-                                                            key={`progress-${option.optionId}-${option.percentage}-${option.selectionCount}`}
-                                                            className={`progress-bar ${option.isCorrect ? 'bg-success' : 'bg-primary'}`}
-                                                            style={{ 
-                                                                width: `${option.percentage}%`,
-                                                                transition: 'width 0.5s ease-in-out'
-                                                            }}
-                                                        ></div>
+                                                    <div className="text-end">
+                                                        <span className="fw-bold text-primary">{option.selectionCount}</span>
+                                                        <small className="text-muted ms-1">({option.percentage}%)</small>
                                                     </div>
                                                 </div>
                                             </div>
                                         </div>
                                     ))}
                                 </div>
+                                {question !== livePollStats[livePollStats.length - 1] && <hr className="mt-4" />}
                             </div>
-                        ))}
+                        ))
+                    ) : (
+                        <div className="text-center text-muted py-5">
+                            <i className="fas fa-users fa-3x mb-3 opacity-25"></i>
+                            <h6>Waiting for student responses...</h6>
+                            <p className="mb-0">Real-time data will appear here when students start answering questions</p>
+                        </div>
+                    )}
+                </div>
+            </div>
+
+            {/* Message when no live data yet but we have database results */}
+            {livePollStats.length === 0 && Object.keys(liveStudents).length === 0 && (
+                <div className="card mb-4">
+                    <div className="card-body text-center py-5">
+                        <i className="fas fa-hourglass-half fs-1 text-muted mb-3"></i>
+                        <h5 className="text-muted">No Active Quiz Sessions</h5>
+                        <div className="text-start">
+                            <p className="text-muted mb-1">
+                                <strong>Completed submissions:</strong> {results.length} students found in database<br />
+                                <strong>Active students:</strong> {Object.keys(liveStudents).length} currently taking the quiz<br />
+                                <strong>Connection status:</strong> {socket.connected ? 'Connected' : 'Disconnected'} (ID: {socket.id})
+                            </p>
+                            <hr />
+                            <p className="text-muted mb-0">
+                                <strong>Real-time results</strong> will appear here automatically as students start taking the quiz.<br />
+                                <small>• Students must select answers to see live polling data<br />
+                                • Results update in real-time as answers are submitted</small>
+                            </p>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* COMPLETED SUBMISSIONS from Database */}
+            {results.length > 0 && (
+                <div className="card">
+                    <div className="card-header bg-primary text-white">
+                        <h5 className="mb-0">
+                            <i className="fas fa-check-circle me-2"></i>
+                            Completed Submissions ({results.length})
+                        </h5>
+                        <small>Students who have finished and submitted the quiz</small>
+                    </div>
+                    <div className="card-body p-0">
+                        <div className="table-responsive">
+                            <table className="table table-hover mb-0">
+                                <thead className="table-light">
+                                    <tr>
+                                        <th>Student</th>
+                                        <th>Score</th>
+                                        <th>Percentage</th>
+                                        <th>Time Taken</th>
+                                        <th>Submitted At</th>
+                                        <th>Grade</th>
+                                        <th>Actions</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {(results || []).map((result, index) => (
+                                        <React.Fragment key={result.id}>
+                                            <tr>
+                                                <td>
+                                                    <div className="d-flex align-items-center">
+                                                        <i className="fas fa-user-circle text-muted me-2"></i>
+                                                        <div>
+                                                            <div className="fw-bold">{getStudentName(result)}</div>
+                                                            <small className="text-muted">ID: {result.student_id || result.id || 'N/A'}</small>
+                                                        </div>
+                                                    </div>
+                                                </td>
+                                                <td>
+                                                    <span className="fw-bold text-primary">
+                                                        {result.score || result.total_score || 0}/{result.total_questions || result.max_score || '?'}
+                                                    </span>
+                                                </td>
+                                                <td>
+                                                    <div className="d-flex align-items-center">
+                                                        <div className="progress me-2" style={{ width: '60px', height: '8px' }}>
+                                                            <div 
+                                                                className={`progress-bar ${getGradeBadgeClass(result.percentage)}`}
+                                                                style={{ width: `${result.percentage}%` }}
+                                                            ></div>
+                                                        </div>
+                                                        <span className="fw-bold">{result.percentage}%</span>
+                                                    </div>
+                                                </td>
+                                                <td>
+                                                    <i className="fas fa-clock text-muted me-1"></i>
+                                                    {result.time_taken}
+                                                </td>
+                                                <td>{formatDate(result.submitted_at)}</td>
+                                                <td>
+                                                    <span className={`badge ${getGradeBadgeClass(result.percentage)}`}>
+                                                        {getGradeLabel(result.percentage)}
+                                                    </span>
+                                                </td>
+                                                <td>
+                                                    <button 
+                                                        className="btn btn-sm btn-outline-primary"
+                                                        onClick={() => toggleRowExpansion(result.student_id || result.id)}
+                                                        title="View detailed answers"
+                                                    >
+                                                        <i className={`fas fa-chevron-${expandedRows.has(result.student_id || result.id) ? 'up' : 'down'} me-1`}></i>
+                                                        {expandedRows.has(result.student_id || result.id) ? 'Hide' : 'Details'}
+                                                    </button>
+                                                </td>
+                                            </tr>
+                                            {expandedRows.has(result.student_id || result.id) && (
+                                                <StudentAnswerDetails 
+                                                    student={{
+                                                        student_id: result.student_id || result.id,
+                                                        student_name: getStudentName(result)
+                                                    }} 
+                                                    quiz={quiz} 
+                                                    answerStats={answerStats}
+                                                />
+                                            )}
+                                        </React.Fragment>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* Database Answer Statistics */}
+            {answerStats.length > 0 && (
+                <div className="card mt-4">
+                    <div className="card-header bg-info text-white">
+                        <h5 className="mb-0">
+                            <i className="fas fa-chart-bar me-2"></i>
+                            Completed Quiz Statistics (Database Results)
+                        </h5>
+                        <small>Answer breakdown from submitted quizzes</small>
+                    </div>
+                    <div className="card-body">
+                        {answerStats && answerStats.length > 0 ? (
+                            (answerStats || []).map(question => (
+                                <div key={question.questionId} className="mb-4">
+                                    <h6 className="fw-bold">Question {question.questionOrder}: {question.questionText}</h6>
+                                    <div className="row">
+                                        {(question.options || []).map(option => (
+                                        <div key={option.optionId} className="col-md-6 mb-2">
+                                            <div className={`card ${option.isCorrect ? 'border-success' : 'border-light'} h-100`}>
+                                                <div className="card-body py-2">
+                                                    <div className="d-flex justify-content-between align-items-center mb-1">
+                                                        <div>
+                                                            {option.isCorrect && <i className="fas fa-check-circle text-success me-2"></i>}
+                                                            {option.optionText}
+                                                        </div>
+                                                        <span className="badge bg-secondary">{option.selectionCount} votes</span>
+                                                    </div>
+                                                    <div className="progress" style={{ height: '6px' }}>
+                                                        <div 
+                                                            className={`progress-bar ${option.isCorrect ? 'bg-success' : 'bg-secondary'}`}
+                                                            style={{ width: `${option.percentage}%` }}
+                                                        ></div>
+                                                    </div>
+                                                    <small className="text-muted">{option.percentage}%</small>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
+                        ))) : (
+                            <div className="text-center py-3">
+                                <p>No completed quiz statistics available yet.</p>
+                            </div>
+                        )}
                     </div>
                 </div>
             )}

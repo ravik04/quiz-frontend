@@ -19,10 +19,10 @@ const AvailableQuizzes = () => {
         
         // Join user room for receiving personal notifications
         if (user?.id) {
-            console.log(`  Joining user room: user_${user.id}`);
+            
             socket.emit('join_user_room', user.id);
         } else {
-            console.log(`⚠️ User not available for socket room join:`, user);
+            
         }
     }, [user]);
 
@@ -30,46 +30,130 @@ const AvailableQuizzes = () => {
         fetchAvailableQuizzes();
     }, [selectedClassId]);
 
-    // Listen for quiz status changes via socket
+    // Listen for live quiz activation/deactivation events (Pure Frontend Socket!)
     useEffect(() => {
-        const handleQuizStatusChanged = (data) => {
-            console.log('  Quiz status changed received:', data);
+        const handleQuizStatusChange = (data) => {
+            
             
             // Update the specific quiz in our local state
             setQuizzes(prev => {
-                const updated = prev.map(quiz => 
-                    quiz.id === data.quizId 
-                        ? { ...quiz, is_live_active: data.isLiveActive }
-                        : quiz
-                );
-                console.log('  Quizzes updated:', updated);
+                const updated = prev.map(quiz => {
+                    if (quiz.id === data.quizId) {
+                        console.log(`🔄 Live update for quiz ${data.quizId}:`, {
+                            from: quiz.is_live_active,
+                            fromType: typeof quiz.is_live_active,
+                            to: data.isLiveActive,
+                            toType: typeof data.isLiveActive
+                        });
+                        return { ...quiz, is_live_active: data.isLiveActive };
+                    }
+                    return quiz;
+                });
+                
                 return updated;
             });
             
             // Show notification to user
-            if (data.isLiveActive) {
-                console.log(`✅ Quiz "${data.quiz.title}" is now available for taking!`);
-            } else {
-                console.log(`❌ Quiz "${data.quiz.title}" is no longer available for taking.`);
-            }
+            const statusMessage = data.isLiveActive 
+                ? `🎉 "${data.quizTitle}" is now LIVE and available for taking!`
+                : `⏸️ "${data.quizTitle}" has been PAUSED and is no longer available.`;
+            
+            alert(statusMessage);
+            
         };
 
-        console.log('  Setting up socket listener for quizStatusChanged');
-        socket.on('quizStatusChanged', handleQuizStatusChanged);
+        // Ensure socket is connected before joining rooms
+        const setupSocketListeners = () => {
+            
+            
+            // Join class rooms for live updates with confirmation
+            if (classes.length > 0) {
+                classes.forEach(classItem => {
+                    socket.emit('join_class_room', classItem.id);
+                    
+                    
+                    // Double-check: emit join again after a short delay to ensure connection
+                    setTimeout(() => {
+                        socket.emit('join_class_room', classItem.id);
+                        
+                    }, 100);
+                });
+            } else {
+                
+            }
+
+            // Set up status change listener
+            socket.on('quiz_live_status_change', handleQuizStatusChange);
+            
+            // Listen for room join confirmations
+            socket.on('room_joined', (data) => {
+                
+            });
+            
+            // Test pong listener
+            socket.on('test_pong', (data) => {
+                
+            });
+        };
+
+        // If socket is connected, setup immediately
+        if (socket.connected) {
+            
+            setupSocketListeners();
+        } else {
+            
+            socket.connect();
+        }
+
+        // Also listen for connection events
+        socket.on('connect', () => {
+            
+            setupSocketListeners();
+        });
+
+        socket.on('disconnect', () => {
+            
+        });
+
+        // Listen for current quiz statuses when joining rooms
+        socket.on('current_quiz_statuses', (statuses) => {
+            
+            
+            // Update quiz statuses based on received data
+            setQuizzes(prev => {
+                const updated = prev.map(quiz => {
+                    const currentStatus = statuses.find(s => s.quizId === quiz.id);
+                    if (currentStatus) {
+                        console.log(`🔄 Updating quiz ${quiz.id} status:`, {
+                            from: quiz.is_live_active,
+                            fromType: typeof quiz.is_live_active,
+                            to: currentStatus.isLiveActive,
+                            toType: typeof currentStatus.isLiveActive
+                        });
+                        return { ...quiz, is_live_active: currentStatus.isLiveActive };
+                    }
+                    return quiz;
+                });
+                return updated;
+            });
+        });
 
         return () => {
-            console.log('  Cleaning up socket listener for quizStatusChanged');
-            socket.off('quizStatusChanged', handleQuizStatusChanged);
+            
+            socket.off('quiz_live_status_change', handleQuizStatusChange);
+            socket.off('current_quiz_statuses');
+            socket.off('connect');
+            socket.off('disconnect');
         };
-    }, []);
+    }, [classes]);
 
     const fetchAvailableQuizzes = async () => {
         try {
-            console.log('AvailableQuizzes - Fetching available quizzes for student...');
+            
             setLoading(true);
             const params = selectedClassId ? `?classId=${selectedClassId}&sortBy=deadline&sortOrder=ASC` : '?sortBy=deadline&sortOrder=ASC';
             const response = await api.get(`/quizzes${params}`);
-            console.log('AvailableQuizzes - Quizzes fetched:', response.data);
+            
             
             // Get submission status for each quiz
             const quizzesWithStatus = await Promise.all(
@@ -103,9 +187,9 @@ const AvailableQuizzes = () => {
 
     const fetchEnrolledClasses = async () => {
         try {
-            console.log('AvailableQuizzes - Fetching enrolled classes...');
+            
             const response = await api.get('/classes');
-            console.log('AvailableQuizzes - Classes fetched:', response.data);
+            
             setClasses(response.data.classes || []);
         } catch (err) {
             console.error('AvailableQuizzes - Error fetching classes:', err);
@@ -146,7 +230,10 @@ const AvailableQuizzes = () => {
 
     const canStartQuiz = (quiz) => {
         const status = getQuizStatus(quiz);
-        return status === 'Available' && quiz.is_live_active === true;
+        // Handle MySQL BOOLEAN (0/1) and JavaScript boolean (true/false)
+        const isLiveActive = !!quiz.is_live_active; // Convert any truthy value to boolean
+        
+        return status === 'Available' && isLiveActive;
     };
 
     const canContinueQuiz = (quiz) => {
@@ -175,10 +262,12 @@ const AvailableQuizzes = () => {
         <div className="container mt-4">
             <div className="d-flex justify-content-between align-items-center mb-4">
                 <h2>Available Quizzes</h2>
-                <button className="btn btn-primary" onClick={fetchAvailableQuizzes}>
-                    <i className="fas fa-sync-alt me-2"></i>
-                    Refresh
-                </button>
+                <div>
+                    <button className="btn btn-primary me-2" onClick={fetchAvailableQuizzes}>
+                        <i className="fas fa-sync-alt me-2"></i>
+                        Refresh
+                    </button>
+                </div>
             </div>
 
             {/* Class Filter */}
@@ -226,16 +315,17 @@ const AvailableQuizzes = () => {
                                                 {status}
                                             </span>
                                             <span className={`badge ${
-                                                quiz.is_live_active 
+                                                !!quiz.is_live_active 
                                                     ? 'bg-success' 
                                                     : 'bg-secondary'
                                             }`}>
                                                 <i className={`fas ${
-                                                    quiz.is_live_active 
+                                                    !!quiz.is_live_active 
                                                         ? 'fa-broadcast-tower' 
                                                         : 'fa-pause-circle'
                                                 } me-1`}></i>
-                                                {quiz.is_live_active ? 'Live' : 'Paused'}
+                                                {!!quiz.is_live_active ? 'Live' : 'Paused'}
+                                                <small className="ms-1" title="Socket-only status, no database">⚡</small>
                                             </span>
                                         </div>
                                     </div>
@@ -299,8 +389,8 @@ const AvailableQuizzes = () => {
                                             <div className="alert alert-warning mb-0 py-2">
                                                 <small>
                                                     <i className="fas fa-pause-circle me-1"></i>
-                                                    <strong>Quiz is paused by professor.</strong> 
-                                                    <br />Please wait for the professor to activate it.
+                                                    <strong>Quiz is paused by professor (Socket-Only ⚡).</strong> 
+                                                    <br />Status updates in real-time - no database involved!
                                                 </small>
                                             </div>
                                         )}

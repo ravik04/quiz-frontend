@@ -42,11 +42,17 @@ const QuizManagement = () => {
   });
 
   useEffect(() => {
+    // Setup socket connection for professor
+    socket.on('connect', () => {
+      socket.emit('join_professor_room', user.id);
+    });
+
     socket.on("quizResultsUpdated", (data) => {
       if (quizzes.some((q) => String(q.id) === String(data.quizId))) {
         fetchQuizzes();
       }
     });
+    
     return () => {
       socket.off("quizResultsUpdated");
     };
@@ -165,26 +171,54 @@ const QuizManagement = () => {
 
   const handleToggleQuizLiveActive = async (quizId, currentStatus) => {
     try {
-      const newStatus = !currentStatus;
-      console.log(`🔄 Toggling quiz ${quizId} from ${currentStatus} to ${newStatus}`);
+      // Calculate new status - handle both boolean and numeric values
+      const isCurrentlyActive = Boolean(currentStatus);
+      const newStatus = !isCurrentlyActive;
       
-      const response = await api.patch(`/quizzes/${quizId}/toggle-live-active`, {
-        isLiveActive: newStatus
+      console.log(`🔄 PURE FRONTEND: Live toggling quiz ${quizId}`);
+      console.log(`📊 Current status: ${currentStatus} → New status: ${newStatus}`);
+      
+      // Get quiz details for socket broadcast
+      const quiz = quizzes.find(q => q.id === quizId);
+      if (!quiz) {
+        setError('Quiz not found');
+        return;
+      }
+
+      // 🔍 DEBUG: Check class ID details
+      console.log(`🔍 PROFESSOR DEBUG: Quiz details:`, {
+        id: quiz.id,
+        title: quiz.title,
+        class_id: quiz.class_id,
+        class_name: quiz.class_name
       });
-      
-      console.log(`  Toggle response:`, response.data);
-      
-      // Update the quiz in local state immediately for better UX
-      setQuizzes(prev => prev.map(quiz => 
-        quiz.id === quizId 
-          ? { ...quiz, is_live_active: newStatus }
-          : quiz
+      console.log(`🔍 PROFESSOR DEBUG: Broadcasting to class_${quiz.class_id}`);
+      console.log(`🔍 PROFESSOR DEBUG: Student should be in class room ${quiz.class_id} to receive this`);
+
+      // Update the quiz in local state immediately (Pure Frontend!)
+      setQuizzes(prev => prev.map(q => 
+        q.id === quizId 
+          ? { ...q, is_live_active: newStatus }
+          : q
       ));
+
+      // Broadcast via socket to students (NO API CALLS!)
+      socket.emit('quiz_live_status_change', {
+        quizId: quizId,
+        quizTitle: quiz.title,
+        classId: quiz.class_id,
+        isLiveActive: newStatus,
+        professorId: user.id,
+        professorName: user.full_name || user.email,
+        timestamp: Date.now()
+      });
+
+      console.log(`📡 SOCKET-ONLY: Quiz ${quizId} ${newStatus ? 'activated' : 'deactivated'} via socket broadcast`);
+      console.log(`� NO DATABASE CALLS - Pure frontend socket communication!`);
       
-      console.log(`✅ Quiz ${quizId} ${newStatus ? 'activated' : 'deactivated'} successfully`);
     } catch (err) {
       console.error('❌ Failed to toggle quiz status:', err);
-      setError(err.response?.data?.message || 'Failed to update quiz status');
+      setError(err.message || 'Failed to update quiz status');
     }
   };
 
@@ -448,19 +482,20 @@ const QuizManagement = () => {
                           {getStatusBadge(quiz)}
                           <button
                             className={`btn btn-sm ms-2 ${
-                              quiz.is_live_active 
+                              Boolean(quiz.is_live_active) 
                                 ? 'btn-outline-warning' 
                                 : 'btn-outline-success'
                             }`}
                             onClick={() => handleToggleQuizLiveActive(quiz.id, quiz.is_live_active)}
-                            title={`Click to ${quiz.is_live_active ? 'pause' : 'activate'} quiz for students`}
+                            title={`Socket-Only: Click to ${Boolean(quiz.is_live_active) ? 'pause' : 'activate'} quiz for students (No Database!)`}
                           >
                             <i className={`fas ${
-                              quiz.is_live_active 
+                              Boolean(quiz.is_live_active) 
                                 ? 'fa-pause' 
                                 : 'fa-play'
                             } me-1`}></i>
-                            {quiz.is_live_active ? 'Pause' : 'Activate'}
+                            {Boolean(quiz.is_live_active) ? 'Pause' : 'Activate'}
+                            <small className="ms-1" title="Socket-only, no database">⚡</small>
                           </button>
                         </div>
                       </td>
@@ -471,7 +506,15 @@ const QuizManagement = () => {
                             className="btn btn-sm btn-outline-primary"
                           >
                             <i className="fas fa-chart-bar me-1"></i>
-                            More...
+                            Results
+                          </Link>
+                          <Link
+                            to={`/professor/edit-quiz/${quiz.id}`}
+                            className="btn btn-sm btn-outline-secondary"
+                            title="Edit Quiz"
+                          >
+                            <i className="fas fa-edit me-1"></i>
+                            Edit
                           </Link>
                           <button
                             className="btn btn-sm btn-outline-danger"
@@ -866,7 +909,7 @@ const QuizManagement = () => {
                       required
                     />
                     <small className="text-muted">
-                      Be specific for better results like country name or object name.
+                      Be specific for better results (e.g., "React Hooks" instead of just "React")
                     </small>
                   </div>
 
@@ -913,7 +956,10 @@ const QuizManagement = () => {
                     </div>
                   </div>
 
-
+                  <div className="alert alert-warning">
+                    <i className="fas fa-exclamation-triangle me-2"></i>
+                    <strong>Note:</strong> AI-generated questions will replace any existing questions in your quiz form. Review and edit them before saving.
+                  </div>
                 </div>
                 <div className="modal-footer">
                   <button

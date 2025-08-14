@@ -11,8 +11,8 @@ const QuizTaking = () => {
     const [quiz, setQuiz] = useState(null);
     const [submission, setSubmission] = useState(null);
     const [currentQuestionIndex, setCurrentQuestionIndex] = useState(0);
-    const [answers, setAnswers] = useState({});
-    const [questionTimeLeft, setQuestionTimeLeft] = useState(0); // per-question timer only
+    const [answers, setAnswers] = useState({}); // Store answers locally only
+    const [questionTimeLeft, setQuestionTimeLeft] = useState(0);
     const questionTimerRef = useRef();
     const [loading, setLoading] = useState(true);
     const [submitting, setSubmitting] = useState(false);
@@ -47,9 +47,11 @@ const QuizTaking = () => {
             startQuiz();
         }
         
-        // Add socket connection logging
+        // Socket setup for real-time communication
         socket.on('connect', () => {
             console.log('Socket connected in QuizTaking:', socket.id);
+            // Join quiz room for real-time updates
+            socket.emit('join_quiz_room', quizId);
         });
         
         socket.on('disconnect', () => {
@@ -127,7 +129,6 @@ const QuizTaking = () => {
         // Use refs to get current state (avoiding stale closure)
         const currentQuestionIdx = currentQuestionIndexRef.current;
         const currentAnswers = answersRef.current;
-        const currentSubmission = submissionRef.current;
         const currentQuiz = quizRef.current;
         
         if (!currentQuiz || !currentQuiz.questions || !currentQuiz.questions[currentQuestionIdx]) {
@@ -142,50 +143,59 @@ const QuizTaking = () => {
         console.log('Current answers state:', currentAnswers);
         console.log('Current question index:', currentQuestionIdx);
 
-        // Submit current answer if it exists (check for valid option ID)
-        if (currentSubmission && answer != null && answer !== undefined) {
-            try {
-                console.log('Auto-submitting answer on time expiry for question:', currentQuestion.id, 'answer:', answer);
-                
-                const response = await api.post('/submissions/answer', {
-                    submissionId: currentSubmission.id,
-                    questionId: currentQuestion.id,
-                    selectedOptionId: answer
-                });
-                
-                console.log('✅ Auto-submitted answer successfully for question:', currentQuestion.id, 'Response:', response.data);
-            } catch (err) {
-                console.error('❌ Failed to auto-submit answer:', err.response?.data || err.message);
+        // Send final answer via socket if exists (NO DB CALL - SOCKET ONLY!)
+        if (answer != null && answer !== undefined) {
+            console.log('Sending final answer via socket on time expiry for question:', currentQuestion.id, 'answer:', answer);
+            
+            // Find the selected option details for socket transmission
+            const selectedOption = currentQuestion?.options?.find(opt => 
+                opt.id === answer || opt.id === parseInt(answer) || opt.id === String(answer)
+            );
+            
+            // Get option text from multiple possible sources
+            let optionText = 'Unknown option';
+            if (selectedOption) {
+                optionText = selectedOption.option_text || selectedOption.text || `Option ${answer}`;
             }
+            
+            console.log('🔍 DEBUG: Finding option for answer:', answer, 'Type:', typeof answer);
+            console.log('🔍 DEBUG: Current question options:', currentQuestion?.options?.map(opt => ({id: opt.id, type: typeof opt.id, text: opt.option_text})));
+            console.log('🔍 DEBUG: Selected option found:', selectedOption);
+            console.log('🔍 DEBUG: Final option text:', optionText);
+            
+            // Emit live answer update via socket (no DB storage)
+            socket.emit('live_answer_update', {
+                studentId: user.id,
+                studentName: user.full_name || user.email,
+                quizId: parseInt(quizId),
+                questionId: currentQuestion.id,
+                selectedOptionId: answer,
+                optionText: optionText,
+                questionText: currentQuestion?.question_text || `Question ${currentQuestion.id}`,
+                timestamp: Date.now(),
+                isTimeExpired: true
+            });
+            
+            console.log('📡 Final answer sent via socket on timer expiry - NO DATABASE CALL!');
         } else {
-            console.log('⚠️ No answer to auto-submit for question:', currentQuestion.id, 'Answer value:', answer, 'Type:', typeof answer);
+            console.log('⚠️ No answer to send for question:', currentQuestion.id, 'Answer value:', answer, 'Type:', typeof answer);
         }
 
-        // Small delay to ensure submission is processed
-        setTimeout(async () => {
+        // Small delay to ensure socket transmission
+        setTimeout(() => {
             // Check if this was the last question
             if (currentQuestionIdx >= currentQuiz.questions.length - 1) {
-                console.log('⏰ Timer expired on last question - completing quiz automatically');
-                // Auto-complete the quiz since we're on the last question
-                try {
-                    const response = await api.post('/submissions/complete', {
-                        submissionId: currentSubmission.id
-                    });
-                    console.log('✅ Quiz auto-completed successfully after timer expiry!', response.data);
-                    navigate(`/student/quiz-results/${currentSubmission.id}`);
-                } catch (err) {
-                    console.error('❌ Failed to auto-complete quiz:', err.response?.data || err.message);
-                    setError(err.response?.data?.message || 'Failed to complete quiz automatically');
-                }
+                console.log('⏰ Timer expired on last question - showing final submission dialog');
+                setShowConfirmSubmit(true);
             } else {
                 console.log('⏰ Timer expired - moving to next question');
                 setCurrentQuestionIndex(currentQuestionIdx + 1);
             }
         }, 100);
-    }, []); // Empty dependency array since we're using refs
+    }, [user, quizId]); // Dependencies for useCallback
 
-    const handleAnswerSelect = async (questionId, optionId) => {
-        // Update local state
+    const handleAnswerSelect = (questionId, optionId) => {
+        // Update local state only - no DB call
         const newAnswers = {
             ...answers,
             [questionId]: optionId
@@ -193,30 +203,60 @@ const QuizTaking = () => {
         
         setAnswers(newAnswers);
         
-        console.log('Answer selected for question:', questionId, 'option:', optionId, 'type:', typeof optionId);
-        console.log('Updated answers state:', newAnswers);
+        console.log('📝 Answer selected locally for question:', questionId, 'option:', optionId);
         
-        // Submit answer immediately to server (like timeout behavior)
-        if (submission) {
-            try {
-                console.log('🚀 Submitting answer immediately for question:', questionId, 'answer:', optionId);
-                
-                await api.post('/submissions/answer', {
-                    submissionId: submission.id,
-                    questionId: questionId,
-                    selectedOptionId: optionId
-                });
-                
-                console.log('✅ Answer submitted immediately for question:', questionId);
-            } catch (err) {
-                console.error('❌ Failed to submit answer immediately for question:', questionId, err.response?.data || err.message);
-                // Don't show error to user as this is background submission
-                // The answer is still stored locally and will be submitted during quiz completion if needed
+        // Find the selected option details for socket transmission
+        const currentQuestion = quiz.questions.find(q => q.id === questionId);
+        const selectedOption = currentQuestion?.options?.find(opt => 
+            opt.id === optionId || opt.id === parseInt(optionId) || opt.id === String(optionId)
+        );
+        
+        // Get option text from multiple possible sources
+        let optionText = 'Unknown option';
+        if (selectedOption) {
+            optionText = selectedOption.option_text || selectedOption.text || `Option ${optionId}`;
+        } else {
+            // Try to get option text from DOM as fallback
+            const optionElement = document.querySelector(`input[value="${optionId}"]`);
+            if (optionElement) {
+                const labelElement = optionElement.closest('label') || optionElement.parentElement?.querySelector('label');
+                if (labelElement) {
+                    optionText = labelElement.textContent?.trim() || `Option ${optionId}`;
+                }
             }
         }
+        
+        console.log('🔍 DEBUG handleAnswerSelect: Finding option for questionId:', questionId, 'optionId:', optionId, 'Type:', typeof optionId);
+        console.log('🔍 DEBUG handleAnswerSelect: Current question:', {
+            id: currentQuestion?.id,
+            text: currentQuestion?.question_text,
+            optionsCount: currentQuestion?.options?.length
+        });
+        console.log('🔍 DEBUG handleAnswerSelect: Current question options:', currentQuestion?.options?.map(opt => ({id: opt.id, type: typeof opt.id, text: opt.option_text})));
+        console.log('🔍 DEBUG handleAnswerSelect: Selected option found:', selectedOption);
+        console.log('🔍 DEBUG handleAnswerSelect: Final option text:', optionText);
+        
+        // Emit live answer update via socket (no DB storage)
+        socket.emit('live_answer_update', {
+            studentId: user.id,
+            studentName: user.full_name || user.email,
+            quizId: parseInt(quizId),
+            questionId: questionId,
+            selectedOptionId: optionId,
+            optionText: optionText,
+            questionText: currentQuestion?.question_text || `Question ${questionId}`,
+            timestamp: Date.now()
+        });
+        
+        console.log('📡 Live answer update sent via socket - IMMEDIATE:', {
+            studentId: user.id,
+            questionId: questionId,
+            selectedOptionId: optionId,
+            optionText: selectedOption?.option_text || 'Unknown option'
+        });
     };
 
-    const handleNextQuestion = async () => {
+    const handleNextQuestion = () => {
         // Safety check
         if (!quiz || !quiz.questions || currentQuestionIndex >= quiz.questions.length) {
             console.error('Cannot proceed to next question: invalid quiz state');
@@ -235,25 +275,42 @@ const QuizTaking = () => {
 
         console.log('Next button clicked. Current question:', currentQuestion.id, 'Answer:', answer, 'Type:', typeof answer);
 
-        // Submit the answer when moving to next question
-        if (submission && answer != null && answer !== undefined) {
-            try {
-                console.log('Submitting answer when moving to next question:', currentQuestion.id, 'answer:', answer);
-                
-                await api.post('/submissions/answer', {
-                    submissionId: submission.id,
-                    questionId: currentQuestion.id,
-                    selectedOptionId: answer
-                });
-
-                console.log('Answer submitted successfully for question:', currentQuestion.id);
-            } catch (err) {
-                console.error('Failed to submit answer:', err);
-                setError(err.response?.data?.message || 'Failed to submit answer');
-                return; // Don't move to next question if submission failed
+        // Send answer via socket only - NO DATABASE CALL!
+        if (answer != null && answer !== undefined) {
+            console.log('Sending answer via socket when moving to next question:', currentQuestion.id, 'answer:', answer);
+            
+            // Find the selected option details for socket transmission
+            const selectedOption = currentQuestion?.options?.find(opt => 
+                opt.id === answer || opt.id === parseInt(answer) || opt.id === String(answer)
+            );
+            
+            // Get option text from multiple possible sources
+            let optionText = 'Unknown option';
+            if (selectedOption) {
+                optionText = selectedOption.option_text || selectedOption.text || `Option ${answer}`;
             }
+            
+            // Emit live answer update via socket (no DB storage)
+            socket.emit('live_answer_update', {
+                studentId: user.id,
+                studentName: user.full_name || user.email,
+                quizId: parseInt(quizId),
+                questionId: currentQuestion.id,
+                selectedOptionId: answer,
+                optionText: optionText,
+                questionText: currentQuestion?.question_text || `Question ${currentQuestion.id}`,
+                timestamp: Date.now()
+            });
+
+            console.log('📡 Answer sent via socket when moving to next question - NO DATABASE CALL!');
+            console.log('📡 NAVIGATION EMISSION:', {
+                studentId: user.id,
+                questionId: currentQuestion.id,
+                selectedOptionId: answer,
+                optionText: optionText
+            });
         } else {
-            console.log('No answer to submit for question:', currentQuestion.id, 'Answer value:', answer, 'Type:', typeof answer);
+            console.log('No answer to send for question:', currentQuestion.id, 'Answer value:', answer, 'Type:', typeof answer);
         }
 
         // Move to next question
@@ -262,7 +319,7 @@ const QuizTaking = () => {
         }
     };
 
-    const handlePreviousQuestion = async () => {
+    const handlePreviousQuestion = () => {
         // Safety check
         if (!quiz || !quiz.questions || currentQuestionIndex >= quiz.questions.length) {
             console.error('Cannot go to previous question: invalid quiz state');
@@ -281,24 +338,27 @@ const QuizTaking = () => {
 
         console.log('Previous button clicked. Current question:', currentQuestion.id, 'Answer:', answer, 'Type:', typeof answer);
 
-        // Submit the current question's answer before going back
-        if (submission && answer != null && answer !== undefined) {
-            try {
-                console.log('Submitting answer before going to previous question:', currentQuestion.id);
-                
-                await api.post('/submissions/answer', {
-                    submissionId: submission.id,
-                    questionId: currentQuestion.id,
-                    selectedOptionId: answer
-                });
+        // Send answer via socket only before going back - NO DATABASE CALL!
+        if (answer != null && answer !== undefined) {
+            console.log('Sending answer via socket before going to previous question:', currentQuestion.id);
+            
+            // Find the selected option details for socket transmission
+            const selectedOption = currentQuestion?.options?.find(opt => opt.id === answer);
+            
+            // Emit live answer update via socket (no DB storage)
+            socket.emit('live_answer_update', {
+                studentId: user.id,
+                studentName: user.full_name || user.email,
+                quizId: parseInt(quizId),
+                questionId: currentQuestion.id,
+                selectedOptionId: answer,
+                optionText: selectedOption?.option_text || 'Unknown option',
+                timestamp: Date.now()
+            });
 
-                console.log('Answer submitted successfully before going back');
-            } catch (err) {
-                console.error('Failed to submit answer before going back:', err);
-                setError(err.response?.data?.message || 'Failed to submit answer');
-            }
+            console.log('📡 Answer sent via socket before going back - NO DATABASE CALL!');
         } else {
-            console.log('No answer to submit for question:', currentQuestion.id, 'Answer value:', answer, 'Type:', typeof answer);
+            console.log('No answer to send for question:', currentQuestion.id, 'Answer value:', answer, 'Type:', typeof answer);
         }
 
         if (currentQuestionIndex > 0) {
@@ -306,91 +366,63 @@ const QuizTaking = () => {
         }
     };
 
-    const handleQuestionJump = async (index) => {
+    const handleQuestionJump = (index) => {
         const currentQuestion = quiz.questions[currentQuestionIndex];
         const answer = answers[currentQuestion.id];
 
-        // Submit the current question's answer before jumping
-        if (submission && answer !== undefined && answer !== '') {
-            try {
-                console.log('Submitting answer before jumping from question:', currentQuestion.id, 'to question:', index + 1);
-                
-                await api.post('/submissions/answer', {
-                    submissionId: submission.id,
-                    questionId: currentQuestion.id,
-                    selectedOptionId: answer
-                });
+        // Send answer via socket only before jumping - NO DATABASE CALL!
+        if (answer !== undefined && answer !== '') {
+            console.log('Sending answer via socket before jumping from question:', currentQuestion.id, 'to question:', index + 1);
+            
+            // Find the selected option details for socket transmission
+            const selectedOption = currentQuestion?.options?.find(opt => opt.id === answer);
+            
+            // Emit live answer update via socket (no DB storage)
+            socket.emit('live_answer_update', {
+                studentId: user.id,
+                studentName: user.full_name || user.email,
+                quizId: parseInt(quizId),
+                questionId: currentQuestion.id,
+                selectedOptionId: answer,
+                optionText: selectedOption?.option_text || 'Unknown option',
+                timestamp: Date.now()
+            });
 
-                console.log('Answer submitted successfully before jumping');
-            } catch (err) {
-                console.error('Failed to submit answer before jumping:', err);
-                setError(err.response?.data?.message || 'Failed to submit answer');
-            }
+            console.log('📡 Answer sent via socket before jumping - NO DATABASE CALL!');
         }
 
         setCurrentQuestionIndex(index);
     };
 
-    const handleCompleteQuiz = async (skipFinalAnswerSubmission = false) => {
+    const handleCompleteQuiz = async () => {
         try {
             setSubmitting(true);
             
-            // Since answers are now submitted immediately when selected,
-            // we only need to ensure any pending answers are submitted as a backup
-            if (!skipFinalAnswerSubmission && quiz && quiz.questions && submission) {
-                console.log('🔄 Checking for any pending answers to submit as backup...');
-                
-                // Only submit answers that might have failed during immediate submission
-                let pendingCount = 0;
-                for (const question of quiz.questions) {
-                    const answer = answers[question.id];
-                    if (answer != null && answer !== undefined) {
-                        pendingCount++;
-                        try {
-                            console.log('📤 Backup submission for question:', question.id, 'answer:', answer);
-                            
-                            await api.post('/submissions/answer', {
-                                submissionId: submission.id,
-                                questionId: question.id,
-                                selectedOptionId: answer
-                            });
-                            
-                            console.log('✅ Backup answer submitted for question:', question.id);
-                            
-                        } catch (err) {
-                            // This might fail if answer was already submitted, which is fine
-                            console.log('ℹ️ Backup submission for question', question.id, 'failed (probably already submitted):', err.response?.data?.message || err.message);
-                        }
-                    }
-                }
-                
-                console.log(`✅ Backup submission check complete. Found ${pendingCount} answers.`);
-                
-                // Small delay to ensure all submissions are processed
-                if (pendingCount > 0) {
-                    console.log('⏳ Waiting for backup submissions to complete...');
-                    await new Promise(resolve => setTimeout(resolve, 300));
-                }
-            }
-
-            console.log('🎯 Starting quiz completion process...');
-            const response = await api.post('/submissions/complete', {
-                submissionId: submission.id
+            console.log('🎯 Completing quiz with all answers at once...');
+            console.log('� Current answers:', answers);
+            
+            // Use the new complete-with-answers endpoint that saves all answers to DB at once
+            const response = await api.post('/submissions/complete-with-answers', {
+                quizId: parseInt(quizId),
+                answers: answers  // All answers collected locally
             });
             
-            console.log('✅ Quiz completed successfully!', response.data);
+            console.log('✅ Quiz completed successfully with all answers!', response.data);
             
-            // Small delay to ensure the socket event for quiz completion is processed
-            await new Promise(resolve => setTimeout(resolve, 200));
+            // Show success message
+            alert(`Quiz completed successfully! Your score: ${response.data.submission.score}%`);
             
-            console.log('🔄 Quiz completion socket event should have been sent. Navigating to results...');
+            // Navigate to student quizzes page
+            navigate('/student/quizzes');
             
-            // Navigate to results page
-            navigate(`/student/quiz-results/${submission.id}`);
-
         } catch (err) {
-            console.error('❌ Failed to complete quiz:', err.response?.data || err.message);
-            setError(err.response?.data?.message || 'Failed to complete quiz');
+            console.error('❌ Failed to complete quiz:', err);
+            console.error('❌ Error response:', err.response);
+            console.error('❌ Error data:', err.response?.data);
+            
+            const errorMessage = err.response?.data?.message || err.message || 'Failed to complete quiz';
+            setError(errorMessage);
+            alert(`Error completing quiz: ${errorMessage}`);
         } finally {
             setSubmitting(false);
             setShowConfirmSubmit(false);
